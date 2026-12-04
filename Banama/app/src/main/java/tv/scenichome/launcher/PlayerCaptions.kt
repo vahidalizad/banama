@@ -34,7 +34,7 @@ import java.util.Locale
 internal const val BILINGUAL_SUBTITLES = "fa+en"
 
 @OptIn(UnstableApi::class)
-internal fun Caption.subtitle(): MediaItem.SubtitleConfiguration {
+internal fun Caption.subtitle(streaming: Boolean): MediaItem.SubtitleConfiguration {
     val path = httpsUri(url)?.path.orEmpty().lowercase(Locale.ROOT)
     val mime = when {
         path.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
@@ -42,7 +42,9 @@ internal fun Caption.subtitle(): MediaItem.SubtitleConfiguration {
         path.endsWith(".ttml") || path.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
         else -> MimeTypes.TEXT_VTT
     }
-    return MediaItem.SubtitleConfiguration.Builder(Uri.parse(url)).setMimeType(mime).setLanguage(language).build()
+    val normalized = subtitlePreferenceKey(language, language).takeIf { it in bilingualLanguages } ?: language
+    return MediaItem.SubtitleConfiguration.Builder(Uri.parse(url)).setMimeType(mime).setLanguage(normalized)
+        .setId(if (streaming) STREAM_CAPTION_ID else null).build()
 }
 
 private val languageCode = Regex("[a-z]{2,3}")
@@ -74,24 +76,50 @@ internal fun subtitleDisplayName(language: String?, label: String?): String? {
     }
 }
 
-internal data class TextTrack(val group: Tracks.Group, val index: Int, val name: String, val preference: String) {
+private const val STREAM_CAPTION_ID = "banama-stream-caption"
+
+private val bilingualLanguages = setOf("fa", "en")
+
+internal data class StreamingFallback(val captions: List<Caption>, val usePlaylist: Boolean)
+
+internal fun MediaEpisode.subtitleFallback(fileLanguages: List<String>, hlsLanguages: Set<String>): StreamingFallback? {
+    if (hls == null) return null
+    val missing = bilingualLanguages - fileLanguages.toSet()
+    val external = captions.associateBy { subtitlePreferenceKey(it.language, it.language) }
+    val sidecars = missing.mapNotNull(external::get)
+    val usePlaylist = (missing - external.keys).any { it in hlsLanguages }
+    return if (sidecars.isEmpty() && !usePlaylist) null else StreamingFallback(sidecars, usePlaylist)
+}
+
+internal data class TextTrack(val group: Tracks.Group, val index: Int, val name: String, val preference: String, val streaming: Boolean) {
     val override get() = TrackSelectionOverride(group.mediaTrackGroup, index)
 }
 
-internal fun Tracks.textTracks(): List<TextTrack> = groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
+internal fun Tracks.textTracks(isStream: Boolean, mergedHls: Boolean): List<TextTrack> = groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
     (0 until group.length).filter(group::isTrackSupported).mapNotNull { index ->
         val format = group.getTrackFormat(index)
         val name = subtitleDisplayName(format.language, format.label) ?: return@mapNotNull null
-        TextTrack(group, index, name, subtitlePreferenceKey(format.language, name))
+        // MergingMediaSource prefixes IDs with the child index. Child 1 is the optional HLS text source.
+        val streaming = isStream || format.id?.substringAfterLast(':') == STREAM_CAPTION_ID ||
+            (mergedHls && group.mediaTrackGroup.id.startsWith("1:"))
+        val language = subtitlePreferenceKey(format.language, name)
+        if (!isStream && streaming && language !in bilingualLanguages) return@mapNotNull null
+        TextTrack(group, index, name, language, streaming)
+    }
+}
+
+internal fun List<TextTrack>.availableSubtitles(): List<TextTrack> {
+    val seen = mutableSetOf<String>()
+    return sortedBy(TextTrack::streaming).filter { track ->
+        if (track.preference in bilingualLanguages) seen.add(track.preference) else true
     }
 }
 
 internal fun List<TextTrack>.bilingualTracks(): List<TextTrack> {
-    for (english in filter { it.preference == "en" }) {
-        val persian = firstOrNull { it.preference == "fa" && it.group.mediaTrackGroup != english.group.mediaTrackGroup }
-        if (persian != null) return listOf(english, persian)
-    }
-    return emptyList()
+    val english = firstOrNull { it.preference == "en" } ?: return emptyList()
+    val persian = firstOrNull { it.preference == "fa" && it.group.mediaTrackGroup != english.group.mediaTrackGroup }
+        ?: return emptyList()
+    return listOf(english, persian)
 }
 
 @OptIn(UnstableApi::class)

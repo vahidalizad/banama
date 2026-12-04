@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -50,8 +51,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -74,8 +77,11 @@ import androidx.media3.common.util.Log
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.FilteringMediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -93,16 +99,17 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val SEEK_JUMP = 10_000L
-private const val SUBTITLE_TEXT_FRACTION = .045f
 
-internal fun subtitleBottomInsets(viewHeight: Int, subtitleHeight: Int, overlayHeight: Int, gap: Int): Pair<Int, Float> {
-    if (subtitleHeight <= 0) return 0 to .12f
+internal fun subtitleBottomInsets(viewHeight: Int, subtitleHeight: Int, overlayHeight: Int, gap: Int,
+    margin: SubtitleMargin = SubtitleMargin.DEFAULT): Pair<Int, Float> {
+    val bottom = .12f + margin.shift
+    if (subtitleHeight <= 0) return 0 to bottom
     val letterbox = (viewHeight - subtitleHeight).coerceAtLeast(0) / 2
     val overlayInset = if (overlayHeight > 0) overlayHeight - letterbox + gap else 0
     // View padding also lifts cues that come with an authored line position.
-    val inset = maxOf((subtitleHeight * .04f).roundToInt(), overlayInset)
+    val inset = maxOf((subtitleHeight * (.04f + margin.shift)).roundToInt(), overlayInset)
         .coerceAtMost((subtitleHeight * .55f).toInt())
-    val extra = (subtitleHeight * .12f - inset).coerceAtLeast(0f) / (subtitleHeight - inset)
+    val extra = (subtitleHeight * bottom - inset).coerceAtLeast(0f) / (subtitleHeight - inset)
     return inset to extra
 }
 
@@ -125,11 +132,11 @@ internal fun MediaPlayerScreen(
             override fun onCues(cueGroup: CueGroup) { secondaryCues = cueGroup.cues }
         })
     }
+    val mediaSources = remember { DefaultMediaSourceFactory(activity, HevcBaseLayerExtractors({ renderers.route.hevcBase })) }
     val player = remember {
         Log.setLogLevel(Log.LOG_LEVEL_OFF)
-        val extractors = HevcBaseLayerExtractors({ renderers.route.hevcBase })
         ExoPlayer.Builder(activity, renderers).setTrackSelector(captionSelector)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(activity, extractors)).build().also { exo ->
+            .setMediaSourceFactory(mediaSources).build().also { exo ->
                 if (BuildConfig.DEBUG) exo.addAnalyticsListener(object : AnalyticsListener {
                     override fun onVideoSizeChanged(eventTime: AnalyticsListener.EventTime, videoSize: VideoSize) {
                         android.util.Log.i("BanamaDecoder", "Video size: ${videoSize.width}x${videoSize.height}")
@@ -159,6 +166,18 @@ internal fun MediaPlayerScreen(
     var playRequested by remember(episode) { mutableStateOf(false) }
     var ended by remember(episode) { mutableStateOf(false) }
     var tracks by remember(episode) { mutableStateOf<List<TextTrack>>(emptyList()) }
+    var playingStream by remember(episode) { mutableStateOf(false) }
+    var attachedFallback by remember(episode) { mutableStateOf<StreamingFallback?>(null) }
+    var hlsLanguages by remember(episode) { mutableStateOf(emptySet<String>()) }
+    var subtitleDelays by remember(episode) { mutableStateOf(emptyMap<String, Long>()) }
+    var resettingCaptions by remember(episode) { mutableStateOf(false) }
+    var style by remember { mutableStateOf(activity.subtitleStyle) }
+    val appearancePreview = remember { listOf(Cue.Builder().setText("Subtitle preview").build()) }
+    val captionStyle = remember(style.color, style.background) {
+        CaptionStyleCompat(style.color.argb, style.background.argb, android.graphics.Color.TRANSPARENT,
+            CaptionStyleCompat.EDGE_TYPE_OUTLINE, android.graphics.Color.BLACK, Typeface.create("sans-serif", Typeface.NORMAL))
+    }
+    var chosenTrack by remember(episode) { mutableStateOf<TextTrack?>(null) }
     var captionName by remember { mutableStateOf<String?>(null) }
     var captionPreference by remember { mutableStateOf(activity.subtitlePreference) }
     var selectedCaptions by remember(episode) { mutableStateOf<List<TextTrack>>(emptyList()) }
@@ -166,6 +185,8 @@ internal fun MediaPlayerScreen(
     var durationMs by remember(episode) { mutableLongStateOf(0L) }
     var scrubMs by remember(episode) { mutableStateOf<Long?>(null) }
     var dialog by remember { mutableStateOf<String?>(null) }
+    val subtitleSettingsOpen = dialog == "subtitle_settings"
+    var subtitlePanelWidth by remember { mutableIntStateOf(0) }
     var controls by remember(episode) { mutableStateOf(true) }
     var controlsHeightPx by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
@@ -205,7 +226,9 @@ internal fun MediaPlayerScreen(
     }
 
     BackHandler {
-        if (scrubMs != null) {
+        if (subtitleSettingsOpen) {
+            dialog = null
+        } else if (scrubMs != null) {
             scrubMs = null
             interaction++
         } else {
@@ -239,18 +262,22 @@ internal fun MediaPlayerScreen(
                 listOfNotNull(tracks.firstOrNull { it.preference == "fa" } ?: tracks.firstOrNull { it.preference == "en" })
             }
         }
-        val track = tracks.firstOrNull { it.preference == captionPreference && it.name == captionName }
+        val track = chosenTrack?.let { chosen -> tracks.firstOrNull { it.override == chosen.override && it.preference == captionPreference } }
+            ?: tracks.firstOrNull { it.preference == captionPreference && it.name == captionName }
             ?: tracks.firstOrNull { it.preference == captionPreference }
         return listOfNotNull(track)
     }
 
-    fun selectCaptions() {
+    fun selectCaptions(timingChanged: Boolean = false) {
         val next = preferredCaptions()
-        if (next.map(TextTrack::override) == selectedCaptions.map(TextTrack::override)) return
         if (next.firstOrNull()?.override != selectedCaptions.firstOrNull()?.override) primaryCues = emptyList()
         if (next.getOrNull(1)?.override != selectedCaptions.getOrNull(1)?.override) secondaryCues = emptyList()
         selectedCaptions = next
-        captionSelector.selectCaptions(next)
+        val textSelected = player.currentTracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected }
+        // Reopen the text streams to retime cues already buffered at the previous offset.
+        if (timingChanged) resettingCaptions = textSelected
+        if (!textSelected) resettingCaptions = false
+        captionSelector.selectCaptions(if (resettingCaptions) emptyList() else next)
     }
 
     suspend fun downloads(refresh: Boolean = false): List<DownloadVideo> = downloadLookup.withLock {
@@ -281,7 +308,8 @@ internal fun MediaPlayerScreen(
                 ended = player.playbackState == Player.STATE_ENDED
                 playRequested = player.playWhenReady && !ended
                 if (events.contains(Player.EVENT_TRACKS_CHANGED)) {
-                    tracks = player.currentTracks.textTracks()
+                    tracks = player.currentTracks.textTracks(playingStream, attachedFallback?.usePlaylist == true).availableSubtitles()
+                    if (playingStream && tracks.isNotEmpty()) hlsLanguages = tracks.mapTo(mutableSetOf(), TextTrack::preference)
                     selectCaptions()
                 }
             }
@@ -325,13 +353,17 @@ internal fun MediaPlayerScreen(
             return renderers.route.retry(format.sampleMimeType, format.codecs)
         }
 
-        suspend fun prepareOnce(url: String, captions: List<Caption>, stream: Boolean, route: DecoderRoute): Boolean {
-            if (preparedUrl == url && renderers.route == route && player.playerError == null &&
+        val failedSubtitles = mutableSetOf<String>()
+        suspend fun prepareOnce(url: String, captions: List<Caption>, stream: Boolean, route: DecoderRoute,
+            fallback: StreamingFallback?): Boolean {
+            if (preparedUrl == url && fallback == null && renderers.route == route && player.playerError == null &&
                 player.playbackState in setOf(Player.STATE_READY, Player.STATE_ENDED)) return true
             preparedUrl = null
             player.stop()
             player.clearMediaItems()
             renderers.route = route
+            playingStream = stream
+            attachedFallback = fallback
             tracks = emptyList()
             primaryCues = emptyList()
             secondaryCues = emptyList()
@@ -339,10 +371,17 @@ internal fun MediaPlayerScreen(
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverrides()
                 .setMaxVideoSize(Int.MAX_VALUE, if (stream) activity.preferredResolution else Int.MAX_VALUE)
                 .setForceHighestSupportedBitrate(stream).build()
-            val item = MediaItem.Builder().setUri(url)
-                .setSubtitleConfigurations(captions.distinctBy { subtitlePreferenceKey(it.language, "") }.map(Caption::subtitle))
+            val item = MediaItem.Builder().setUri(url).setSubtitleConfigurations(
+                captions.distinctBy(Caption::url).map { it.subtitle(stream) } + fallback?.captions.orEmpty().map { it.subtitle(true) },
+            )
             if (stream) item.setMimeType(MimeTypes.APPLICATION_M3U8)
-            player.setMediaItem(item.build(), position)
+            val video = mediaSources.createMediaSource(item.build())
+            val source = if (fallback?.usePlaylist == true) {
+                val playlist = MediaItem.Builder().setUri(checkNotNull(streamEpisode.hls))
+                    .setMimeType(MimeTypes.APPLICATION_M3U8).build()
+                MergingMediaSource(video, FilteringMediaSource(mediaSources.createMediaSource(playlist), C.TRACK_TYPE_TEXT))
+            } else video
+            player.setMediaSource(SubtitleTimingSource(source) { subtitleDelays }, position)
             player.prepare()
             val available = withTimeoutOrNull(20_000) {
                 snapshotFlow {
@@ -359,9 +398,10 @@ internal fun MediaPlayerScreen(
             return false
         }
 
-        suspend fun prepare(url: String, captions: List<Caption>, stream: Boolean, initial: DecoderRoute): Boolean {
+        suspend fun prepare(url: String, captions: List<Caption>, stream: Boolean, initial: DecoderRoute,
+            fallback: StreamingFallback? = null): Boolean {
             var route = initial
-            while (!prepareOnce(url, captions, stream, route)) route = nextDecoder() ?: return false
+            while (!prepareOnce(url, captions, stream, route, fallback)) route = nextDecoder() ?: return false
             return true
         }
 
@@ -413,7 +453,16 @@ internal fun MediaPlayerScreen(
                         else "The player couldn’t read the release from the server."
                     return null
                 }
-                if (prepare(release.url, release.captions, stream = false, route)) {
+                var available = prepare(release.url, release.captions, stream = false, route)
+                if (available && release.url !in failedSubtitles) {
+                    val present = player.currentTracks.textTracks(false, attachedFallback?.usePlaylist == true).map(TextTrack::preference)
+                    val fallback = streamEpisode.subtitleFallback(present, hlsLanguages)
+                    if (fallback != null && !prepare(release.url, release.captions, false, renderers.route, fallback)) {
+                        failedSubtitles.add(release.url)
+                        available = prepare(release.url, release.captions, false, renderers.route)
+                    }
+                }
+                if (available) {
                     if (!player.isCurrentMediaItemSeekable) {
                         attemptProblem = "The file opened, but the player couldn’t seek through it."
                         return null
@@ -470,6 +519,10 @@ internal fun MediaPlayerScreen(
         choice = choice ?: previous?.takeIf { requested != null }?.let { openChoice(it) } ?: bestQuality()
 
         while (choice != null) {
+            if (activeQuality?.download?.url != choice.download?.url && subtitleDelays.isNotEmpty()) {
+                subtitleDelays = emptyMap()
+                selectCaptions(timingChanged = true)
+            }
             activeQuality = choice
             selectStream(choice)
             if (player.duration in 1..position) player.seekTo(0)
@@ -486,6 +539,11 @@ internal fun MediaPlayerScreen(
             val retry = nextDecoder()
             choice = if (release != null) {
                 when {
+                    error.type == ExoPlaybackException.TYPE_SOURCE &&
+                        attachedFallback != null && failedSubtitles.add(release.url) -> {
+                        failedDownloads.remove(release.url)
+                        openDownload(release, renderers.route)
+                    }
                     expiredLink() -> freshDownload(release)?.let { openDownload(it, renderers.route) }
                     retry != null -> {
                         failedDownloads.remove(release.url)
@@ -615,19 +673,27 @@ internal fun MediaPlayerScreen(
         dialog = null
     }
 
+    val showControls = controls && ready && !subtitleSettingsOpen
+    val playbackLabel = if (playRequested) "Pause" else if (ended) "Replay" else "Play"
     Box(Modifier.fillMaxSize().background(Color.Black).onPreviewKeyEvent { key ->
         val event = key.nativeKeyEvent
         interaction++
-        if (dialog != null || !ready) return@onPreviewKeyEvent false
+        if (dialog != null && !subtitleSettingsOpen) return@onPreviewKeyEvent false
         val down = event.action == KeyEvent.ACTION_DOWN
         val keyCode = event.keyCode
         when {
+            subtitleSettingsOpen && keyCode == KeyEvent.KEYCODE_ESCAPE -> {
+                if (!down && !event.isCanceled) dialog = null
+                true
+            }
+            !ready -> false
             keyCode in setOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE) -> {
                 if (down && event.repeatCount == 0) setPlaying(
-                    if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) !player.playWhenReady else keyCode == KeyEvent.KEYCODE_MEDIA_PLAY,
+                    if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) !playRequested else keyCode == KeyEvent.KEYCODE_MEDIA_PLAY,
                 )
                 true
             }
+            subtitleSettingsOpen -> false
             keyCode == KeyEvent.KEYCODE_MEDIA_REWIND || keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
                 if (down) seekTo(elapsedMs + if (keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) -SEEK_JUMP else SEEK_JUMP)
                 true
@@ -690,11 +756,6 @@ internal fun MediaPlayerScreen(
                         original.visibility = View.GONE
                         val captions = SubtitleView(context).apply {
                             id = R.id.banama_subtitle_overlay
-                            setStyle(CaptionStyleCompat(
-                                android.graphics.Color.WHITE, android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT,
-                                CaptionStyleCompat.EDGE_TYPE_OUTLINE, android.graphics.Color.BLACK,
-                                Typeface.create("sans-serif", Typeface.NORMAL),
-                            ))
                         }
                         (original.parent as ViewGroup).addView(captions, original.layoutParams)
                     }
@@ -703,16 +764,22 @@ internal fun MediaPlayerScreen(
             modifier = Modifier.fillMaxSize(),
             update = { view ->
                 view.keepScreenOn = activity.foreground && ready && running
-                val overlayHeight = if (controls && ready) controlsHeightPx else 0
+                val overlayHeight = if (showControls) controlsHeightPx else 0
                 view.findViewById<SubtitleView>(R.id.banama_subtitle_overlay)?.apply {
+                    setStyle(captionStyle)
                     val main = primaryCues.takeIf { selectedCaptions.isNotEmpty() }.orEmpty()
                     val extra = secondaryCues.takeIf { selectedCaptions.size == 2 }.orEmpty()
-                    setCues(displayCaptions(main, extra, persianTypeface, selectedCaptions.firstOrNull()?.preference == "fa"))
+                    setCues(if (subtitleSettingsOpen && selectedCaptions.isEmpty()) appearancePreview else
+                        displayCaptions(main, extra, persianTypeface, selectedCaptions.firstOrNull()?.preference == "fa"))
                     doOnLayout {
-                        val (inset, extra) = subtitleBottomInsets(view.height, height, overlayHeight, subtitleGapPx)
-                        setPadding(0, 0, 0, inset)
+                        val (inset, extra) = subtitleBottomInsets(view.height, height, overlayHeight, subtitleGapPx, style.margin)
+                        // The movie stays full-screen while both caption lines fit beside the settings panel.
+                        val rightInset = if (subtitleSettingsOpen) {
+                            (subtitlePanelWidth + subtitleGapPx - (view.width - width) / 2).coerceIn(0, width)
+                        } else 0
+                        setPadding(0, 0, rightInset, inset)
                         setBottomPaddingFraction(extra)
-                        setFixedTextSize(TypedValue.COMPLEX_UNIT_PX, height * SUBTITLE_TEXT_FRACTION)
+                        setFixedTextSize(TypedValue.COMPLEX_UNIT_PX, height * style.size.fraction)
                     }
                 }
             },
@@ -722,11 +789,11 @@ internal fun MediaPlayerScreen(
             },
         )
         if (!ready) Box(Modifier.fillMaxSize().background(Color.Black))
-        if (!controls && chapterLabel == null) Box(Modifier.fillMaxSize().focusRequester(hiddenFocus).focusable())
+        if (!subtitleSettingsOpen && !controls && chapterLabel == null) Box(Modifier.fillMaxSize().focusRequester(hiddenFocus).focusable())
         if (!ready && !unavailable) {
             Text("Preparing playback…", Modifier.align(Alignment.Center), fontSize = 21.sp)
         }
-        if (controls && ready) {
+        if (showControls) {
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { controlsHeightPx = it.height }
                     .background(Brush.verticalGradient(
@@ -747,7 +814,7 @@ internal fun MediaPlayerScreen(
                         }
                     }
                     MediaIconButton(
-                        if (playRequested) "Pause" else if (ended) "Replay" else "Play",
+                        playbackLabel,
                         if (playRequested) R.drawable.media_pause else R.drawable.media_play,
                         "player/play", move, { selected = it },
                         modifier = Modifier.size(56.dp), shape = CircleShape,
@@ -776,7 +843,7 @@ internal fun MediaPlayerScreen(
                 }
             }
         }
-        if (chapterLabel != null) Action(
+        if (!subtitleSettingsOpen && chapterLabel != null) Action(
             chapterLabel,
             {
                 when {
@@ -791,6 +858,22 @@ internal fun MediaPlayerScreen(
             ),
             icon = R.drawable.media_next_episode,
         )
+        if (subtitleSettingsOpen && !unavailable) {
+            SubtitleSettings(preferredCaptions(), subtitleDelays, style, playbackLabel, playRequested, ready,
+                togglePlayback = { setPlaying(!player.playWhenReady || ended) },
+                close = { dialog = null },
+                adjust = { language, delta ->
+                    subtitleDelays = subtitleDelays + (language to ((subtitleDelays[language] ?: 0L) + delta))
+                    selectCaptions(timingChanged = true)
+                },
+                applyStyle = {
+                    style = it
+                    activity.subtitleStyle = it
+                },
+                modifier = Modifier.align(Alignment.CenterEnd).onSizeChanged { subtitlePanelWidth = it.width }
+                    .padding(end = 24.dp, top = 20.dp, bottom = 20.dp).width(320.dp),
+            )
+        }
     }
     when {
         unavailable -> MediaDialog(
@@ -798,21 +881,13 @@ internal fun MediaPlayerScreen(
             listOf("Back"), close = onClose,
         ) { onClose() }
         dialog == "subtitles" -> {
-            val bilingual = tracks.bilingualTracks().isNotEmpty()
-            val bilingualIndex = if (bilingual) 1 else -1
-            val trackOffset = if (bilingual) 2 else 1
-            val selectIndex = if (bilingual && captionPreference == BILINGUAL_SUBTITLES) 1
-                else tracks.indexOf(preferredCaptions().firstOrNull()).let { if (it >= 0) it + trackOffset else 0 }
-            MediaDialog("Subtitles", "No subtitles are available for this source.".takeIf { tracks.isEmpty() },
-                listOf("Off") + listOfNotNull("Persian + English".takeIf { bilingual }) + tracks.map(TextTrack::name),
-                initial = selectIndex, close = { dialog = null }) { index ->
-                val track = tracks.getOrNull(index - trackOffset)
-                captionName = track?.name
-                captionPreference = if (index == bilingualIndex) BILINGUAL_SUBTITLES else track?.preference
-                activity.subtitlePreference = captionPreference
+            SubtitlePicker(tracks, preferredCaptions(), close = { dialog = null }, openSettings = { dialog = "subtitle_settings" }) { option ->
+                chosenTrack = option.track
+                captionName = option.track?.name
+                captionPreference = option.preference
+                activity.subtitlePreference = option.preference
                 selectCaptions()
                 dialog = null
-                interaction++
             }
         }
         dialog == "episodes" -> EpisodePicker(
@@ -909,6 +984,7 @@ internal fun MediaIconButton(
 ) {
     FocusSurface(
         id, move, focused, click, modifier.semantics {
+            role = Role.Button
             contentDescription = label
             saved?.let { selected = it }
         }, enabled = enabled, glassShape = shape,
