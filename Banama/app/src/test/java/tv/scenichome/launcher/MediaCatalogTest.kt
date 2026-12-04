@@ -25,18 +25,37 @@ class MediaCatalogTest {
 
     @Test
     fun homeOnlyReadsWaitUntilHomeReturnsAndRetriesIgnoreDeadlines() {
-        val deadlines = mutableMapOf("account" to 100L, "home" to 110L, "watch" to 120L)
+        val deadlines = mutableMapOf("account" to 100L, "history" to 100L, "home" to 110L, "watch" to 120L)
         val home = RefreshSchedule(true, null, true, deadlines)
         assertEquals(listOf("notify", "liked"), home.due(90))
         val title = RefreshSchedule(false, null, true, deadlines)
         assertEquals(emptyList<String>(), title.due(90))
         assertEquals(10L, title.delayFrom(90))
         val watch = RefreshSchedule(false, MediaLibrary.WATCHLIST, true, deadlines)
-        assertEquals(listOf("account", "watch"), watch.due(90, force = true))
+        assertEquals(listOf("account", "history", "watch"), watch.due(90, force = true))
         deadlines["notify"] = 125
         deadlines["liked"] = 125
-        assertEquals(listOf("account", "home"), home.due(110))
+        assertEquals(listOf("history"), home.due(90, enteringHome = true))
+        assertEquals(listOf("account", "history", "home"), home.due(110, enteringHome = true))
         assertEquals(listOf("home"), RefreshSchedule(true, null, false, emptyMap()).due(90))
+    }
+
+    @Test
+    fun aLocallyPlayedTitleCanResumeBeforeTheServerListsItAndSurvivesRestart() {
+        val movie = JSONObject("""{"id":9,"title":{"english":"Movie"},"options":{"is_series":false,"free_stream":true},
+            "info":{"year":2025},"image":{"cover":"https://example.com/cover.jpg"}}""").mediaTitle()!!
+        val series = movie.copy(id = 2, name = "Series", type = TitleType.SERIES)
+        val position = WatchPosition(EpisodeNumber(0, 0), 7_000)
+        val restored = movie.resumeCard().mediaTitle()!!
+        assertEquals(movie, restored)
+        val bookmark = LocalProgress(position, position.episode, null, 10, title = restored)
+        val progress = mapOf(movie.id to bookmark)
+        assertEquals(listOf(movie), resumeTitles(emptyMap(), progress))
+        val serverTitle = movie.copy(description = "Updated details")
+        val history = mapOf(series.id to WatchedTitle(series, WatchPosition(EpisodeNumber(1, 2), 0)),
+            movie.id to WatchedTitle(serverTitle, position))
+        assertEquals(listOf(series, serverTitle), resumeTitles(history, progress))
+        assertEquals(listOf(series, serverTitle), resumeTitles(history, mapOf(movie.id to bookmark.copy(title = null))))
     }
 
     @Test

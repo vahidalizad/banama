@@ -325,6 +325,7 @@ private enum class SearchControl(val label: String, val icon: Int, val apiKey: S
 
 private const val SEARCH_PAGE_LIMIT = 8
 private const val SEARCH_REUSE_MS = 60_000L
+private const val SEARCH_DEBOUNCE_MS = 1_200L
 
 internal class MediaSearchState(val library: MediaLibrary? = null) {
     val input = TextFieldState()
@@ -427,7 +428,7 @@ internal fun MediaSearchScreen(
     var filterFailed by remember { mutableStateOf(false) }
     val request = state.lookupKey(media)
     var retry by remember(request) { mutableIntStateOf(0) }
-    var submittedQuery by remember(state) { mutableStateOf<String?>(null) }
+    var submittedQuery by remember(state) { mutableStateOf(request.query) }
     val recent = remember(state, request.revision, retry, media.accountRevision) {
         RecentReads<Pair<String, Int>, TitlePage>(SEARCH_PAGE_LIMIT, SEARCH_REUSE_MS)
     }
@@ -467,7 +468,7 @@ internal fun MediaSearchScreen(
         failed = false
         busy = true
         try {
-            if (request.query.isNotBlank() && request.query != submittedQuery) delay(320)
+            if (request.query != submittedQuery) delay(SEARCH_DEBOUNCE_MS)
             submittedQuery = request.query
             if (!reloading) grid.scrollToItem(0)
             failed = tryNama { state.load(media, request, recent, retry = retry > 0) }.isFailure
