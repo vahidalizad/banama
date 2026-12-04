@@ -215,7 +215,7 @@ internal fun MediaPlayerScreen(
         lastSaved = checkpoint
         val playedEpisode = streamEpisode
         activity.lifecycleScope.launch {
-            activity.media.recordProgress(title.id, playedEpisode, time, durationMs, accountRevision, directFile)
+            activity.media.recordProgress(title, playedEpisode, time, durationMs, accountRevision, directFile)
         }
         return true
     }
