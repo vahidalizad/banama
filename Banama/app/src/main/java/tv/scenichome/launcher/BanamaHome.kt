@@ -122,8 +122,10 @@ internal fun BanamaHome(activity: MainActivity) {
     val readyForUpdateCheck by rememberUpdatedState(activity.foreground && homeVisible && homeRefreshed && upcomingRefreshed)
 
     LaunchedEffect(activity.foreground, media.accountRevision, homeVisible, visibleLibrary) {
+        var enteringHome = homeVisible
         if (activity.foreground) while (true) {
-            val nextRefresh = media.refresh(homeVisible, visibleLibrary)
+            val nextRefresh = media.refresh(homeVisible, visibleLibrary, enteringHome = enteringHome)
+            enteringHome = false
             if (homeVisible) homeRefreshed = true
             delay(nextRefresh)
         }
@@ -237,7 +239,7 @@ private fun HomeScreen(
 
     val upcoming by remember(media) { derivedStateOf { media.heroEpisodes } }
     val latest = upcoming.firstOrNull()
-    var heroTitleId by rememberSaveable(accountRevision) { mutableIntStateOf(0) }
+    var heroTitleId by remember(accountRevision) { mutableIntStateOf(0) }
     val hero = upcoming.firstOrNull { it.title.id == heroTitleId } ?: latest
     var suggestedFocus by rememberSaveable(accountRevision) { mutableStateOf("") }
     val shelves = remember(media.connected, media.shelves, media.suggestions) {
@@ -374,8 +376,9 @@ private fun HomeScreen(
                                 EpisodeHero(
                                     media, upcoming, hero, move,
                                     focused = { episode ->
-                                        heroTitleId = episode.title.id
-                                        focused(heroKey(heroTitleId))
+                                        val target = heroKey(episode.title.id)
+                                        focused(target)
+                                        if (lastFocus == target) heroTitleId = episode.title.id
                                     },
                                     open = onHero, options = { heroMenu = it },
                                     showOptionsHint = lastFocus == heroKey(hero.title.id),
