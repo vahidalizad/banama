@@ -34,7 +34,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -199,30 +198,23 @@ internal fun MediaPlayerScreen(
         mutableLongStateOf(activity.media.lastPlayed(title.id)?.takeIf { it.episode == episode.key }?.timeMs ?: 0L)
     }
     var lastSaved by remember(episode) { mutableStateOf<Pair<Long, Boolean>?>(null) }
-    var saveOnPlay by remember(episode) { mutableStateOf(false) }
     var playAfterSwitch by remember(episode) { mutableStateOf(true) }
     val hiddenFocus = remember { FocusRequester() }
     val nextEpisode = remember(catalog, episode) { if (title.series) catalog.nextEpisode(episode) else null }
 
-    fun saveProgress(): Boolean {
-        if (!ready) return false
+    fun saveProgress() {
+        val playedEpisode = player.currentMediaItem?.localConfiguration?.tag as? MediaEpisode ?: return
+        if (playedEpisode.key != episode.key || !ready || (lastSaved == null && !player.isPlaying)) return
         val time = player.currentPosition
         val durationMs = player.duration
-        if (time !in 1_000L..durationMs) return false
+        if (durationMs <= 0 || time !in 0L..durationMs) return
         val directFile = activeQuality?.download != null
         val checkpoint = time / 1000 to directFile
-        if (checkpoint == lastSaved) return true
+        if (checkpoint == lastSaved) return
         lastSaved = checkpoint
-        val playedEpisode = streamEpisode
         activity.lifecycleScope.launch {
             activity.media.recordProgress(title, playedEpisode, time, durationMs, accountRevision, directFile)
         }
-        return true
-    }
-
-    fun playWithProgress() {
-        player.play()
-        saveOnPlay = !player.isPlaying || !saveProgress()
     }
 
     BackHandler {
@@ -291,15 +283,15 @@ internal fun MediaPlayerScreen(
         options.getOrNull()?.also { downloadOptions = it }.orEmpty()
     }
 
-    val saveLatestProgress by rememberUpdatedState(::saveProgress)
     DisposableEffect(player) {
-        onDispose {
-            saveLatestProgress()
-            player.release()
-        }
+        onDispose { player.release() }
     }
     DisposableEffect(player, episode) {
         val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) saveProgress()
+            }
+
             override fun onCues(cueGroup: CueGroup) { primaryCues = cueGroup.cues }
 
             override fun onEvents(playerInstance: Player, events: Player.Events) {
@@ -315,7 +307,10 @@ internal fun MediaPlayerScreen(
             }
         }
         player.addListener(listener)
-        onDispose { player.removeListener(listener) }
+        onDispose {
+            saveProgress()
+            player.removeListener(listener)
+        }
     }
 
     var preparedUrl by remember(episode) { mutableStateOf<String?>(null) }
@@ -371,7 +366,7 @@ internal fun MediaPlayerScreen(
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverrides()
                 .setMaxVideoSize(Int.MAX_VALUE, if (stream) activity.preferredResolution else Int.MAX_VALUE)
                 .setForceHighestSupportedBitrate(stream).build()
-            val item = MediaItem.Builder().setUri(url).setSubtitleConfigurations(
+            val item = MediaItem.Builder().setUri(url).setTag(streamEpisode).setSubtitleConfigurations(
                 captions.distinctBy(Caption::url).map { it.subtitle(stream) } + fallback?.captions.orEmpty().map { it.subtitle(true) },
             )
             if (stream) item.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -527,7 +522,7 @@ internal fun MediaPlayerScreen(
             selectStream(choice)
             if (player.duration in 1..position) player.seekTo(0)
             ready = true
-            if (activity.foreground && playAfterSwitch) playWithProgress()
+            if (activity.foreground && playAfterSwitch) player.play()
             if (qualityProblem != null && dialog == null) dialog = "quality_unavailable"
             val error = snapshotFlow { playbackEvent.let { player.playerError } }.filterNotNull().first()
 
@@ -572,7 +567,6 @@ internal fun MediaPlayerScreen(
         while (true) {
             elapsedMs = player.currentPosition.coerceAtLeast(0)
             durationMs = player.duration.coerceAtLeast(0)
-            if (saveOnPlay && player.isPlaying && saveProgress()) saveOnPlay = false
             delay(500)
         }
     }
@@ -643,7 +637,7 @@ internal fun MediaPlayerScreen(
     fun setPlaying(play: Boolean) {
         if (play) {
             if (ended) seekTo(0)
-            playWithProgress()
+            player.play()
         } else {
             saveProgress()
             player.pause()

@@ -30,23 +30,15 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal data class LocalProgress(
     val position: WatchPosition,
-    val furthest: EpisodeNumber,
     val serverAtSave: WatchPosition?,
     val watchedAt: Long,
     val directFile: Boolean = false,
     val title: MediaTitle? = null,
 ) {
     fun resumeWith(server: WatchPosition?): WatchPosition {
-        if (server == null) return position
-        if (directFile) {
-            val episodeOrder = position.episode.compareTo(server.episode)
-            return if (episodeOrder > 0 || (episodeOrder == 0 && position.timeMs / 1000 > server.timeMs / 1000)) {
-                position
-            } else server
-        }
-        return if (server == serverAtSave ||
-            (server.episode == position.episode && kotlin.math.abs(server.timeMs - position.timeMs) < 30_000L)
-        ) position else server
+        if (server == null || server.episode != position.episode || server == serverAtSave) return position
+        if (directFile) return if (position.timeMs / 1000 > server.timeMs / 1000) position else server
+        return if (kotlin.math.abs(server.timeMs - position.timeMs) < 30_000L) position else server
     }
 }
 
@@ -58,8 +50,18 @@ internal fun MediaTitle.resumeCard() = JSONObject().put("id", id)
         .put("free_stream", freeStream).put("free_download", freeDownload))
     .put("image", JSONObject().put("cover", cover).put("poster", JSONObject().put("preview", poster)))
 
-internal fun resumeTitles(history: Map<Int, WatchedTitle>, progress: Map<Int, LocalProgress>): List<MediaTitle> =
-    history.values.map(WatchedTitle::title) + progress.filterKeys { it !in history }.values.mapNotNull(LocalProgress::title)
+internal fun continueWatching(
+    history: Map<Int, WatchedTitle>,
+    progress: Map<Int, LocalProgress>,
+    watchlist: List<MediaTitle>,
+    hidden: Set<Int>,
+    lastPlayed: (Int) -> WatchPosition?,
+): List<WatchedTitle> {
+    val titles = history.values.map(WatchedTitle::title) + progress.values.mapNotNull(LocalProgress::title) + watchlist
+    return titles.distinctBy(MediaTitle::id).filterNot { it.id in hidden }
+        .mapNotNull { title -> lastPlayed(title.id)?.let { WatchedTitle(title, it) } }
+        .sortedByDescending { progress[it.title.id]?.watchedAt ?: 0L }
+}
 
 private fun WatchPosition.toJson() = JSONObject().put("season", episode.season).put("episode", episode.episode)
     .put("timeMs", timeMs)
@@ -109,7 +111,6 @@ private class NamaSession(context: Context) {
             val item = saved.getJSONObject(key)
             id to LocalProgress(
                 item.getJSONObject("position").toPosition(),
-                EpisodeNumber(item.optInt("furthestSeason"), item.optInt("furthestEpisode")),
                 item.optJSONObject("serverAtSave")?.toPosition(),
                 item.optLong("watchedAt"),
                 item.optBoolean("directFile"),
@@ -125,7 +126,6 @@ private class NamaSession(context: Context) {
         val saved = JSONObject()
         progress.forEach { (id, value) ->
             saved.put(id.toString(), JSONObject().put("position", value.position.toJson())
-                .put("furthestSeason", value.furthest.season).put("furthestEpisode", value.furthest.episode)
                 .put("serverAtSave", value.serverAtSave?.toJson()).put("watchedAt", value.watchedAt)
                 .put("directFile", value.directFile).put("title", value.title?.resumeCard()))
         }
@@ -176,7 +176,7 @@ internal class RefreshSchedule(
 }
 
 internal class MediaStore(context: Context) {
-    private class SeriesIndex(val revision: Int, val episodes: List<UpcomingEpisode>)
+    private class SeriesIndex(val revision: Int, val title: MediaTitle)
 
     private val api = NamaApi()
     private val session = NamaSession(context)
@@ -201,8 +201,6 @@ internal class MediaStore(context: Context) {
     private val libraryRevisions = mutableStateMapOf<MediaLibrary, Int>()
     private val watchlist get() = shelves[MediaLibrary.WATCHLIST]?.titles.orEmpty()
     var suggestions by mutableStateOf<List<MediaTitle>>(emptyList())
-        private set
-    var upcomingLoaded by mutableStateOf(false)
         private set
     private var connectionIssue by mutableStateOf(false)
     private var watchFailed by mutableStateOf(false)
@@ -376,7 +374,6 @@ internal class MediaStore(context: Context) {
         indexedRevision = 0
         catalogRevision = 0
         watchFailed = false
-        upcomingLoaded = false
         lists = emptyMap()
         history = emptyMap()
         historyLoaded = false
@@ -506,22 +503,11 @@ internal class MediaStore(context: Context) {
         return localProgress[id]?.resumeWith(server) ?: server
     }
 
-    private fun watchedThrough(id: Int): EpisodeNumber? =
-        listOfNotNull(serverPosition(id)?.episode, localProgress[id]?.furthest).maxOrNull()
-
-    private val upcoming: List<UpcomingEpisode>
+    val heroEpisodes: List<WatchedTitle>
         get() {
-            val titles = watchlist.map(MediaTitle::id) + seriesIndex.keys.filter { has("watchlist", it) }
-            return titles.distinct().mapNotNull { seriesIndex[it]?.episodes?.nextAfter(watchedThrough(it)) }
+            val indexed = seriesIndex.values.map { it.title }.filter { has("watchlist", it.id) }
+            return continueWatching(history, localProgress, watchlist + indexed, hiddenHeroTitles, ::lastPlayed)
         }
-
-    private val resumeEpisodes: List<UpcomingEpisode>
-        get() = resumeTitles(history, localProgress).mapNotNull { title ->
-            lastPlayed(title.id)?.let { UpcomingEpisode(title, it.episode) }
-        }
-
-    val heroEpisodes: List<UpcomingEpisode>
-        get() = orderedHeroEpisodes(resumeEpisodes, upcoming, localProgress.mapValues { it.value.watchedAt }, hiddenHeroTitles)
 
     suspend fun hideHeroTitle(titleId: Int, revision: Int) = sessionLock.withLock {
         if (token == null || revision != accountRevision) return@withLock
@@ -535,7 +521,7 @@ internal class MediaStore(context: Context) {
         withContext(NonCancellable + Dispatchers.IO) { session.saveProgress(progress, hidden) }
     }
 
-    suspend fun refreshUpcoming() = coroutineScope {
+    suspend fun refreshWatchlistPositions() = coroutineScope {
         val current = token ?: return@coroutineScope
         val revision = catalogRevision
         if (revision == indexedRevision || SystemClock.elapsedRealtime() >= (nextCheck[MediaLibrary.WATCHLIST.key] ?: 0L)) {
@@ -558,26 +544,18 @@ internal class MediaStore(context: Context) {
         for (batch in titles.filter { seriesIndex[it.id]?.revision != revision }.chunked(4)) {
             batch.map { title -> async { refreshSeries(title, current, revision) } }.forEach { it.await() }
         }
-        if (current == token && revision == catalogRevision) {
-            if (titles.all { seriesIndex[it.id]?.revision == revision }) indexedRevision = revision
-            upcomingLoaded = true
+        if (current == token && revision == catalogRevision && titles.all { seriesIndex[it.id]?.revision == revision }) {
+            indexedRevision = revision
         }
     }
 
     private suspend fun refreshSeries(title: MediaTitle, current: String, revision: Int, reuse: Boolean = false) {
         val previous = seriesIndex[title.id]
         val historyPosition = history[title.id]?.position
-        val data = tryNama { stream(title, current, reuse) }
-        if (current != token || revision != catalogRevision) return
-        val streamed = data.getOrNull()
-        val releases = if (streamed?.savedPosition != null || watchedThrough(title.id) != null) {
-            tryNama { download(title, current, reuse) }.getOrNull() ?: return
-        } else emptyList()
+        val streamed = tryNama { stream(title, current, reuse) }.getOrElse { return }
         if (current != token || revision != catalogRevision || seriesIndex[title.id] !== previous) return
-        if (data.isFailure && (previous != null || releases.isEmpty())) return
         if (streamed != null && history[title.id]?.position == historyPosition) streamProgress[title.id] = streamed.savedPosition
-        val catalog = streamed ?: PlaybackCatalog(emptyList(), 0, 0L)
-        seriesIndex[title.id] = SeriesIndex(revision, catalog.includeDownloads(releases).seriesEpisodes(title))
+        seriesIndex[title.id] = SeriesIndex(revision, title)
     }
 
     suspend fun refreshTitlePosition(title: MediaTitle) {
@@ -605,8 +583,7 @@ internal class MediaStore(context: Context) {
             if (revision != accountRevision) return
             val sessionToken = token ?: return
             val position = WatchPosition(episode.key, timeMs)
-            val furthest = watchedThrough(titleId)?.let { maxOf(it, episode.key) } ?: episode.key
-            val checkpoint = LocalProgress(position, furthest, serverPosition(titleId), System.currentTimeMillis(), directFile, title)
+            val checkpoint = LocalProgress(position, serverPosition(titleId), System.currentTimeMillis(), directFile, title)
             localProgress = localProgress + (titleId to checkpoint)
             hiddenHeroTitles = hiddenHeroTitles - titleId
             saveLocalProgress()
@@ -660,8 +637,8 @@ internal class MediaStore(context: Context) {
         if (current != token) throw NamaFailure()
         if (current != null) {
             if (streamed != null) streamProgress[title.id] = streamed.savedPosition
-            if (releases?.isSuccess == true && streamResult.isSuccess && has("watchlist", title.id)) {
-                seriesIndex[title.id] = SeriesIndex(catalogRevision, combined.seriesEpisodes(title))
+            if (title.series && streamResult.isSuccess && has("watchlist", title.id)) {
+                seriesIndex[title.id] = SeriesIndex(catalogRevision, title)
             }
         }
         combined

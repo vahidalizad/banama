@@ -133,12 +133,12 @@ private fun CatalogImage(
 @Composable
 internal fun EpisodeHero(
     media: MediaStore,
-    episodes: List<UpcomingEpisode>,
-    selected: UpcomingEpisode,
+    episodes: List<WatchedTitle>,
+    selected: WatchedTitle,
     move: FocusMove?,
-    focused: (UpcomingEpisode) -> Unit,
-    open: (UpcomingEpisode) -> Unit,
-    options: (UpcomingEpisode) -> Unit,
+    focused: (WatchedTitle) -> Unit,
+    open: (WatchedTitle) -> Unit,
+    options: (WatchedTitle) -> Unit,
     showOptionsHint: Boolean,
     modifier: Modifier,
 ) {
@@ -153,13 +153,10 @@ internal fun EpisodeHero(
     ) {
         Text(selected.title.name, fontSize = 23.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
-        val resume = media.lastPlayed(selected.title.id)?.takeIf { it.episode == selected.episode }
-        val caption = resume?.let {
-            listOfNotNull(
-                selected.episode.label().takeIf { selected.title.series },
-                "Resume ${clockTime(it.timeMs / 1000)}",
-            ).joinToString(" · ")
-        } ?: selected.episode.label()
+        val caption = listOfNotNull(
+            selected.position.episode.label().takeIf { selected.title.series },
+            "Resume ${clockTime(selected.position.timeMs / 1000)}",
+        ).joinToString(" · ")
         Text(
             buildAnnotatedString {
                 append(caption)
@@ -178,7 +175,7 @@ internal fun EpisodeHero(
                 val active = selected.title.id == episode.title.id
                 var hasFocus by remember { mutableStateOf(false) }
                 val label = "Open ${episode.title.name}" +
-                    (if (episode.title.series) " · ${episode.episode.label()}" else "")
+                    (if (episode.title.series) " · ${episode.position.episode.label()}" else "")
                 val selectedBorder = if (active && !hasFocus) Modifier.border(1.dp, Color(0xBFFFFFFF), RoundedCornerShape(12.dp))
                     else Modifier
                 FocusSurface(
@@ -999,7 +996,7 @@ internal fun MediaTitleScreen(
     activity: MainActivity,
     original: MediaTitle,
     onConnect: () -> Unit,
-    heroEpisode: EpisodeNumber?,
+    fromContinueWatching: Boolean,
     onClose: () -> Unit,
 ) {
     val media = activity.media
@@ -1025,7 +1022,8 @@ internal fun MediaTitleScreen(
             actionFocus = FocusMove("title/play", actionFocus.revision + 1)
         } else {
             catalog = data
-            val requestedEpisode = heroEpisode?.let { key -> data.episodes.firstOrNull { it.key == key } }
+            val resume = if (fromContinueWatching) media.lastPlayed(title.id) else null
+            val requestedEpisode = resume?.let { saved -> data.episodes.firstOrNull { it.key == saved.episode } }
             if (title.series && requestedEpisode == null) picking = true
             else playing = requestedEpisode ?: data.episodes.first()
         }
