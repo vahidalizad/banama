@@ -117,7 +117,6 @@ internal data class EpisodeNumber(val season: Int, val episode: Int) : Comparabl
 
 internal data class WatchPosition(val episode: EpisodeNumber, val timeMs: Long)
 internal data class WatchedTitle(val title: MediaTitle, val position: WatchPosition)
-internal data class UpcomingEpisode(val title: MediaTitle, val episode: EpisodeNumber)
 
 internal data class MediaEpisode(
     val fileId: Int,
@@ -169,26 +168,6 @@ internal data class PlaybackCatalog(
 
     fun nextEpisode(after: MediaEpisode): MediaEpisode? =
         episodes.filter { it.key > after.key }.minByOrNull(MediaEpisode::key)
-}
-
-internal fun PlaybackCatalog.seriesEpisodes(title: MediaTitle): List<UpcomingEpisode> =
-    episodes.filter { it.number > 0 }
-        .distinctBy(MediaEpisode::key).sortedBy(MediaEpisode::key)
-        .map { UpcomingEpisode(title, it.key) }
-
-internal fun List<UpcomingEpisode>.nextAfter(watched: EpisodeNumber?): UpcomingEpisode? =
-    watched?.let { previous -> firstOrNull { it.episode > previous } }
-
-internal fun orderedHeroEpisodes(
-    history: List<UpcomingEpisode>,
-    upcoming: List<UpcomingEpisode>,
-    watchedAt: Map<Int, Long>,
-    hidden: Set<Int>,
-): List<UpcomingEpisode> {
-    // A next episode replaces the resume card without moving it out of watch-history order.
-    return (history + upcoming).associateBy { it.title.id }.values
-        .filterNot { it.title.id in hidden }
-        .sortedByDescending { watchedAt[it.title.id] ?: 0L }
 }
 
 internal fun isUhd(width: Int, height: Int) = width >= 3840 || height >= 2160

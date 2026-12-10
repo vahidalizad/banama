@@ -19,7 +19,7 @@ class HomeFocusTest {
         val titles = (1..6).map { id ->
             JSONObject("""{"id":$id,"title":{"english":"Title $id"},"options":{"title_type":"movie"}}""").mediaTitle()!!
         }
-        val movie = UpcomingEpisode(titles.last(), EpisodeNumber(0, 0))
+        val movie = WatchedTitle(titles.last(), WatchPosition(EpisodeNumber(0, 0), 0L))
         assertEquals(movie.title, homeBackdropTitle(movie, titles, "home/suggested/2"))
         assertEquals(titles[4], homeBackdropTitle(null, titles, "home/suggested/5"))
         assertEquals(titles.first(), homeBackdropTitle(null, titles, "home/suggested/99"))

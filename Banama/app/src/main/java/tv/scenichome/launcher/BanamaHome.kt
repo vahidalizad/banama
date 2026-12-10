@@ -97,7 +97,7 @@ internal fun initialHomeFocus(resumeId: Int?, suggestedId: Int?, waitingForResum
         else -> "home/search"
     }
 
-internal fun homeBackdropTitle(hero: UpcomingEpisode?, suggestions: List<MediaTitle>, suggestedFocus: String): MediaTitle? =
+internal fun homeBackdropTitle(hero: WatchedTitle?, suggestions: List<MediaTitle>, suggestedFocus: String): MediaTitle? =
     hero?.title ?: suggestions.firstOrNull { "home/suggested/${it.id}" == suggestedFocus } ?: suggestions.firstOrNull()
 
 @Composable
@@ -107,7 +107,7 @@ internal fun BanamaHome(activity: MainActivity) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var pairing by rememberSaveable { mutableStateOf(false) }
     var title by remember { mutableStateOf<MediaTitle?>(null) }
-    var heroEpisode by remember { mutableStateOf<EpisodeNumber?>(null) }
+    var fromContinueWatching by remember { mutableStateOf(false) }
     var searchLibrary by rememberSaveable { mutableStateOf<MediaLibrary?>(null) }
     val catalogSearch = remember { MediaSearchState() }
     val savedSearch = remember(media.accountRevision) {
@@ -118,8 +118,8 @@ internal fun BanamaHome(activity: MainActivity) {
     val homeVisible = !pairing && heading == null && !searchOpen
     val visibleLibrary = searchLibrary.takeIf { searchOpen && heading == null && !pairing }
     var homeRefreshed by remember { mutableStateOf(false) }
-    var upcomingRefreshed by remember(media.accountRevision, media.catalogRevision) { mutableStateOf(false) }
-    val readyForUpdateCheck by rememberUpdatedState(activity.foreground && homeVisible && homeRefreshed && upcomingRefreshed)
+    var watchlistPositionsRefreshed by remember(media.accountRevision, media.catalogRevision) { mutableStateOf(false) }
+    val readyForUpdateCheck by rememberUpdatedState(activity.foreground && homeVisible && homeRefreshed && watchlistPositionsRefreshed)
 
     LaunchedEffect(activity.foreground, media.accountRevision, homeVisible, visibleLibrary) {
         var enteringHome = homeVisible
@@ -140,8 +140,8 @@ internal fun BanamaHome(activity: MainActivity) {
     }
     LaunchedEffect(activity.foreground, homeVisible, media.accountRevision, media.catalogRevision) {
         if (activity.foreground && homeVisible) {
-            media.refreshUpcoming()
-            upcomingRefreshed = true
+            media.refreshWatchlistPositions()
+            watchlistPositionsRefreshed = true
         }
     }
     LaunchedEffect(activity.notice) {
@@ -164,9 +164,9 @@ internal fun BanamaHome(activity: MainActivity) {
                         pairing = false
                     })
                     heading != null -> stateHolder.SaveableStateProvider("title/${heading.id}") {
-                        MediaTitleScreen(activity, heading, { pairing = true }, heroEpisode) {
+                        MediaTitleScreen(activity, heading, { pairing = true }, fromContinueWatching) {
                             title = null
-                            heroEpisode = null
+                            fromContinueWatching = false
                         }
                     }
                     searchOpen -> stateHolder.SaveableStateProvider("search/${searchLibrary?.key ?: "catalog"}") {
@@ -179,7 +179,7 @@ internal fun BanamaHome(activity: MainActivity) {
                                 searchOpen = true
                             }, { pairing = true },
                             onTitle = { title = it },
-                            onHero = { heroEpisode = it.episode; title = it.title },
+                            onHero = { fromContinueWatching = true; title = it.title },
                         )
                     }
                 }
@@ -203,14 +203,14 @@ private fun HomeScreen(
     onSearch: (MediaLibrary?) -> Unit,
     onConnect: () -> Unit,
     onTitle: (MediaTitle) -> Unit,
-    onHero: (UpcomingEpisode) -> Unit,
+    onHero: (WatchedTitle) -> Unit,
 ) {
     val media = activity.media
     val accountRevision = media.accountRevision
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var profileOpen by remember { mutableStateOf(false) }
-    var heroMenu by remember(accountRevision) { mutableStateOf<UpcomingEpisode?>(null) }
+    var heroMenu by remember(accountRevision) { mutableStateOf<WatchedTitle?>(null) }
     var lastFocus by rememberSaveable { mutableStateOf("") }
     var currentFocus by remember { mutableStateOf<String?>(null) }
     var sequence by remember { mutableIntStateOf(0) }
@@ -237,10 +237,10 @@ private fun HomeScreen(
         }
     }
 
-    val upcoming by remember(media) { derivedStateOf { media.heroEpisodes } }
-    val latest = upcoming.firstOrNull()
+    val history by remember(media) { derivedStateOf { media.heroEpisodes } }
+    val latest = history.firstOrNull()
     var heroTitleId by remember(accountRevision) { mutableIntStateOf(0) }
-    val hero = upcoming.firstOrNull { it.title.id == heroTitleId } ?: latest
+    val hero = history.firstOrNull { it.title.id == heroTitleId } ?: latest
     var suggestedFocus by rememberSaveable(accountRevision) { mutableStateOf("") }
     val shelves = remember(media.connected, media.shelves, media.suggestions) {
         buildList {
@@ -255,7 +255,7 @@ private fun HomeScreen(
     val headerTargets = listOfNotNull("home/update".takeIf { updates.available != null }, "home/search", "home/account")
     val focusRows by remember(media, shelves, headerTargets) {
         derivedStateOf {
-            (listOf(headerTargets, upcoming.map { heroKey(it.title.id) }) +
+            (listOf(headerTargets, history.map { heroKey(it.title.id) }) +
                 shelves.flatMap { (key, _, titles) ->
                     val library = MediaLibrary.entries.firstOrNull { it.key == key }
                     listOf(
@@ -374,7 +374,7 @@ private fun HomeScreen(
                         if (hero != null) {
                             CompositionLocalProvider(LocalBringIntoViewSpec provides rowScroll) {
                                 EpisodeHero(
-                                    media, upcoming, hero, move,
+                                    media, history, hero, move,
                                     focused = { episode ->
                                         val target = heroKey(episode.title.id)
                                         focused(target)

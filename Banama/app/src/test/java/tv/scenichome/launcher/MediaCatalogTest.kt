@@ -48,14 +48,16 @@ class MediaCatalogTest {
         val position = WatchPosition(EpisodeNumber(0, 0), 7_000)
         val restored = movie.resumeCard().mediaTitle()!!
         assertEquals(movie, restored)
-        val bookmark = LocalProgress(position, position.episode, null, 10, title = restored)
+        val bookmark = LocalProgress(position, null, 10, title = restored)
         val progress = mapOf(movie.id to bookmark)
-        assertEquals(listOf(movie), resumeTitles(emptyMap(), progress))
+        assertEquals(listOf(WatchedTitle(movie, position)), continueWatching(emptyMap(), progress, emptyList(), emptySet()) { position })
         val serverTitle = movie.copy(description = "Updated details")
         val history = mapOf(series.id to WatchedTitle(series, WatchPosition(EpisodeNumber(1, 2), 0)),
             movie.id to WatchedTitle(serverTitle, position))
-        assertEquals(listOf(series, serverTitle), resumeTitles(history, progress))
-        assertEquals(listOf(series, serverTitle), resumeTitles(history, mapOf(movie.id to bookmark.copy(title = null))))
+        for (local in listOf(bookmark, bookmark.copy(title = null))) {
+            val cards = continueWatching(history, mapOf(movie.id to local), emptyList(), emptySet()) { history[it]?.position }
+            assertEquals(listOf(history.getValue(movie.id), history.getValue(series.id)), cards)
+        }
     }
 
     @Test
@@ -180,7 +182,7 @@ class MediaCatalogTest {
     }
 
     @Test
-    fun directFileResumeUsesTheLaterEpisodeThenTheGreaterSecond() {
+    fun directFileResumeKeepsThePlayedEpisodeAndReconcilesItsPosition() {
         val episode = EpisodeNumber(2, 4)
         val position = WatchPosition(episode, 120_900L)
         val earlier = WatchPosition(episode, 72_000L)
@@ -188,22 +190,25 @@ class MediaCatalogTest {
         val later = WatchPosition(episode, 121_000L)
         val previousEpisode = WatchPosition(EpisodeNumber(2, 3), 1_800_000L)
         val nextEpisode = WatchPosition(EpisodeNumber(2, 5), 10_000L)
-        val saved = LocalProgress(position, episode, nextEpisode, 1L, directFile = true)
+        val saved = LocalProgress(position, nextEpisode, 1L, directFile = true)
         assertEquals(position, saved.resumeWith(null))
         assertEquals(position, saved.resumeWith(previousEpisode))
-        assertEquals(nextEpisode, saved.resumeWith(nextEpisode))
+        assertEquals(position, saved.resumeWith(nextEpisode))
+        assertEquals(position, saved.resumeWith(nextEpisode.copy(timeMs = 60_000L)))
         assertEquals(position, saved.resumeWith(earlier))
         assertEquals(sameSecond, saved.resumeWith(sameSecond))
         assertEquals(later, saved.resumeWith(later))
     }
 
     @Test
-    fun hlsAndOlderBookmarksKeepTheirServerReconciliation() {
+    fun streamResumeKeepsThePlayedEpisodeWhenAnOlderReportArrivesAfterASwitch() {
         val episode = EpisodeNumber(2, 4)
         val position = WatchPosition(episode, 72_000L)
         val serverAtSave = WatchPosition(EpisodeNumber(2, 5), 180_000L)
-        val saved = LocalProgress(position, episode, serverAtSave, 1L)
+        val saved = LocalProgress(position, serverAtSave, 1L)
         assertEquals(position, saved.resumeWith(serverAtSave))
+        assertEquals(position, saved.resumeWith(serverAtSave.copy(timeMs = 210_000L)))
+        assertEquals(position, saved.resumeWith(WatchPosition(EpisodeNumber(2, 3), 1_800_000L)))
         assertEquals(position, saved.resumeWith(WatchPosition(episode, 88_000L)))
         val changed = WatchPosition(episode, 120_000L)
         assertEquals(changed, saved.resumeWith(changed))
@@ -244,7 +249,7 @@ class MediaCatalogTest {
     }
 
     @Test
-    fun watchHistorySupportsZeroTimeAndFiltersOutAlreadyPlayedEpisodes() {
+    fun watchHistorySupportsZeroTimeAndNextEpisodeFollowsCatalogOrder() {
         val history = JSONObject("""
             {"posts":[{"id":22,"title":{"english":"Series"},"options":{"is_series":true},
                 "data":{"season":1,"episode":"10","time":0}},
@@ -262,11 +267,6 @@ class MediaCatalogTest {
             ]}
         """).playbackCatalog().includeDownloads(listOf(DownloadVideo(1, 11, "https://media.example/uhd.mkv", emptyList())))
         assertEquals(watched.position, catalog.savedPosition)
-        val episodes = catalog.seriesEpisodes(watched.title)
-        assertEquals(null, episodes.nextAfter(null))
-        assertEquals(EpisodeNumber(1, 11), episodes.nextAfter(watched.position.episode)?.episode)
-        assertEquals(EpisodeNumber(2, 1), episodes.nextAfter(EpisodeNumber(1, 11))?.episode)
-        assertEquals(null, episodes.nextAfter(EpisodeNumber(2, 1)))
         val lastInSeason = catalog.episodes.first { it.fileId == 17 }
         val download = catalog.nextEpisode(lastInSeason)!!
         assertEquals(EpisodeNumber(1, 11), download.key)
@@ -276,23 +276,23 @@ class MediaCatalogTest {
     }
 
     @Test
-    fun heroOrdersNextEpisodesAndResumesByWatchActivityAndHidesWholeTitles() {
-        fun card(id: Int, number: Int): UpcomingEpisode {
-            val title = JSONObject("""{"id":$id,"title":{"english":"Series $id"}}""").mediaTitle()!!
-            return UpcomingEpisode(title, EpisodeNumber(1, number))
+    fun continueWatchingUsesTheSavedEpisodeEvenInTheCreditsAndIncludesWatchedTitlesFromTheWatchlist() {
+        val series = JSONObject("""{"id":1,"title":{"english":"Series"},"options":{"is_series":true}}""").mediaTitle()!!
+        val other = series.copy(id = 2)
+        val unwatched = series.copy(id = 3)
+        val credits = WatchPosition(EpisodeNumber(1, 2), 1_785_000L)
+        val laterEpisode = WatchPosition(EpisodeNumber(1, 3), 0L)
+        val history = mapOf(series.id to WatchedTitle(series, laterEpisode))
+        val local = LocalProgress(credits, laterEpisode, 10, title = series)
+        fun cards(hidden: Set<Int>) = continueWatching(history, mapOf(series.id to local), listOf(series, other, unwatched), hidden) {
+            when (it) {
+                series.id -> local.resumeWith(history[it]?.position)
+                other.id -> laterEpisode
+                else -> null
+            }
         }
-        val history = listOf(card(2, 1), card(1, 3), card(3, 5))
-        val upcoming = listOf(card(5, 2), card(1, 4), card(2, 2), card(4, 3))
-        val playedOnTv = mapOf(4 to 200L, 3 to 100L, 1 to 0L)
-
-        assertEquals(
-            listOf(card(4, 3), card(3, 5), card(2, 2), card(1, 4), card(5, 2)),
-            orderedHeroEpisodes(history, upcoming, playedOnTv, emptySet()),
-        )
-        assertEquals(
-            listOf(card(4, 3), card(3, 5), card(2, 2)),
-            orderedHeroEpisodes(history, upcoming, playedOnTv, setOf(1, 5)),
-        )
+        assertEquals(listOf(WatchedTitle(series, credits), WatchedTitle(other, laterEpisode)), cards(emptySet()))
+        assertEquals(listOf(WatchedTitle(other, laterEpisode)), cards(setOf(series.id)))
     }
 
     @Test
