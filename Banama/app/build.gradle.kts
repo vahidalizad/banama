@@ -25,8 +25,8 @@ android {
         // The optional FFmpeg decoder is compiled against Android API 26.
         minSdk = if (bundledHevc) 26 else 24
         targetSdk = 35
-        versionCode = 30
-        versionName = "1.1.20"
+        versionCode = 31
+        versionName = "1.1.21"
         buildConfigField("boolean", "BUNDLED_HEVC", bundledHevc.toString())
         buildConfigField("String", "THIRTY_NAMA_API", localString("thirtyNama.api", "https://world.hana-api.com/api/v2"))
         buildConfigField("String", "THIRTY_NAMA_CLIENT", localString("thirtyNama.clientKey"))
