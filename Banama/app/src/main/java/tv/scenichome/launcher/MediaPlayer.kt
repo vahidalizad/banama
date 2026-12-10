@@ -205,8 +205,8 @@ internal fun MediaPlayerScreen(
     fun saveProgress() {
         val playedEpisode = player.currentMediaItem?.localConfiguration?.tag as? MediaEpisode ?: return
         if (playedEpisode.key != episode.key || !ready || (lastSaved == null && !player.isPlaying)) return
-        val time = player.currentPosition
         val durationMs = player.duration
+        val time = if (player.playbackState == Player.STATE_ENDED) durationMs else player.currentPosition
         if (durationMs <= 0 || time !in 0L..durationMs) return
         val directFile = activeQuality?.download != null
         val checkpoint = time / 1000 to directFile
